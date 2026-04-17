@@ -1,0 +1,178 @@
+from flask import Flask, render_template, request
+from flask_socketio import SocketIO, emit, join_room
+import random
+import uuid
+
+app = Flask(__name__)
+app.config["SECRET_KEY"] = "wolf-game"
+
+# مهم للنشر (eventlet)
+socketio = SocketIO(app, cors_allowed_origins="*", async_mode="eventlet")
+
+rooms = {}
+
+# =========================
+# إنشاء/جلب غرفة
+# =========================
+def get_room(room):
+    if room not in rooms:
+        rooms[room] = {
+            "players": [],
+            "roles": {},
+            "alive": {},
+            "votes": {},
+            "wolf_votes": {},
+            "started": False
+        }
+    return rooms[room]
+
+
+# =========================
+# الصفحة الرئيسية
+# =========================
+@app.route("/")
+def home():
+    return render_template("index.html")
+
+
+# =========================
+# دخول لاعب
+# =========================
+@socketio.on("join")
+def join(data):
+    username = data.get("username")
+    room = data.get("room")
+
+    if not room:
+        room = str(uuid.uuid4())[:6]
+
+    r = get_room(room)
+    join_room(room)
+
+    if username not in r["players"]:
+        r["players"].append(username)
+        r["alive"][username] = True
+
+    emit("room_joined", {"room": room, "players": r["players"]}, to=request.sid)
+    emit("chat", f"👤 {username} دخل اللعبة", to=room)
+
+
+# =========================
+# بدء اللعبة
+# =========================
+@socketio.on("start")
+def start(data):
+    room = data.get("room")
+    r = get_room(room)
+
+    players = r["players"]
+
+    if len(players) < 3:
+        emit("chat", "❌ لازم لاعبين أكثر", to=room)
+        return
+
+    random.shuffle(players)
+
+    roles = ["ذئب", "عراف", "حارس"]
+
+    while len(roles) < len(players):
+        roles.append("قروي")
+
+    random.shuffle(roles)
+
+    r["roles"] = {p: roles[i] for i, p in enumerate(players)}
+    r["started"] = True
+
+    emit("chat", "🌙 بدأت اللعبة", to=room)
+
+    # إرسال الدور لكل لاعب بشكل صحيح
+    for p in players:
+        emit("role", r["roles"][p], to=request.sid)
+
+
+# =========================
+# شات عام
+# =========================
+@socketio.on("chat")
+def chat(data):
+    room = data.get("room")
+    msg = data.get("msg")
+    emit("chat", msg, to=room)
+
+
+# =========================
+# شات الذئاب
+# =========================
+@socketio.on("wolf_chat")
+def wolf_chat(data):
+    room = data.get("room")
+    player = data.get("player")
+    msg = data.get("msg")
+
+    r = get_room(room)
+
+    if r["roles"].get(player) != "ذئب":
+        return
+
+    for p in r["players"]:
+        if r["roles"].get(p) == "ذئب":
+            emit("wolf_chat", msg, to=request.sid)
+
+
+# =========================
+# تصويت عادي
+# =========================
+@socketio.on("vote")
+def vote(data):
+    room = data.get("room")
+    player = data.get("player")
+    target = data.get("target")
+
+    r = get_room(room)
+    r["votes"][player] = target
+
+
+# =========================
+# تصويت الذئاب
+# =========================
+@socketio.on("wolf_vote")
+def wolf_vote(data):
+    room = data.get("room")
+    player = data.get("player")
+    target = data.get("target")
+
+    r = get_room(room)
+    r["wolf_votes"][player] = target
+
+
+# =========================
+# تنفيذ النتائج
+# =========================
+@socketio.on("resolve")
+def resolve(data):
+    room = data.get("room")
+    r = get_room(room)
+
+    # قتل الذئاب (أغلب تصويت)
+    if r["wolf_votes"]:
+        victim = max(set(r["wolf_votes"].values()),
+                     key=list(r["wolf_votes"].values()).count)
+        r["alive"][victim] = False
+        emit("chat", f"💀 الذئاب قتلت {victim}", to=room)
+
+    # طرد النهار
+    if r["votes"]:
+        kicked = max(set(r["votes"].values()),
+                      key=list(r["votes"].values()).count)
+        r["alive"][kicked] = False
+        emit("chat", f"🚫 تم طرد {kicked}", to=room)
+
+    r["votes"] = {}
+    r["wolf_votes"] = {}
+
+
+# =========================
+# تشغيل السيرفر (مهم للنشر)
+# =========================
+if __name__ == "__main__":
+    socketio.run(app, host="0.0.0.0", port=10000)
